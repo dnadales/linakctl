@@ -5,19 +5,23 @@ use std::time::Duration;
 use zbus::blocking::Connection;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
-const USAGE: &str = "usage: linakctl <command>\n\ncommands:\n  height             print the desk height\n  pair               pair the desk in front of you and make it the desk linakctl uses\n";
+const USAGE: &str = "usage: linakctl <command>\n\ncommands:\n  height             print the desk height\n  pair               pair the desk in front of you and make it the desk linakctl uses\n  move <n>           move the desk to <n> tenths mm absolute\n  calibrate          store the travel limit of the desk, which moves it to its top\n";
 
 // The UUIDs the desk advertises. BlueZ re-derives its object paths after an upgrade, so
 // linakctl resolves the paths from these. See linak-ble-protocol.md, "GATT map".
 const DESK_UUID: &str = "99fa0001-338a-1024-8a49-009c0215f78a";
 const HEIGHT_UUID: &str = "99fa0021-338a-1024-8a49-009c0215f78a";
 const DPG_UUID: &str = "99fa0011-338a-1024-8a49-009c0215f78a";
+const MOVE_UUID: &str = "99fa0031-338a-1024-8a49-009c0215f78a";
 
 /// One desk, with every path resolved and the offset read.
 struct Desk {
     conn: Connection,
     height: String,
+    dpg: String,
+    move_to: String,
     offset: u32,
+    address: String,
 }
 
 fn main() -> ExitCode {
@@ -31,7 +35,9 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("height") => height(),
+        Some("move") => move_to(),
         Some("pair") => pair(),
+        Some("calibrate") => calibrate(),
         Some(other) => {
             eprintln!("error: unknown command '{other}', run 'linakctl --help'");
             ExitCode::from(2)
@@ -71,6 +77,114 @@ fn report(value: &[u8], offset: u32) -> ExitCode {
     }
 }
 
+/// Moves the desk to an absolute height in tenths of a millimetre.
+/// The argument is parsed before the link comes up, so a wrong one costs no connection.
+fn move_to() -> ExitCode {
+    let Some(Ok(absolute)) = std::env::args().nth(2).map(|arg| arg.parse::<u32>()) else {
+        return bad_target();
+    };
+
+    let desk = match desk() {
+        Ok(desk) => desk,
+        Err(code) => return code,
+    };
+    let limit = match travel_limit(&desk) {
+        Ok(limit) => limit,
+        Err(code) => return code,
+    };
+
+    let Some(target) = raw_target(absolute, desk.offset, limit) else {
+        return fail(&format!(
+            "target {absolute} is outside {} to {}, run 'linakctl height' to read the current height",
+            desk.offset,
+            desk.offset + u32::from(limit)
+        ));
+    };
+
+    if let Err(err) = register(&desk) {
+        return fail(&format!(
+            "cannot register a client ID with the desk ({err}), run 'linakctl move {absolute}' again"
+        ));
+    }
+
+    match run_move(&desk, target) {
+        Ok(Move::Stopped(value)) => report(&value, desk.offset),
+        // A desk that drops every write reads the same as one that has arrived. Only the
+        // distance left tells them apart.
+        Ok(Move::NeverMoved(value)) => match raw_position(&value) {
+            Some(position) if position.abs_diff(target) >= MIN_MOVE => fail(&format!(
+                "the desk accepted the writes and did not move towards {absolute}, check that nothing blocks it, then run 'linakctl move {absolute}' again"
+            )),
+            _ => report(&value, desk.offset),
+        },
+        Ok(Move::Timeout) => fail(&format!(
+            "the desk did not reach {absolute} in {MOVE_TIMEOUT:?}, run 'linakctl height' to read where it stopped"
+        )),
+        Err(err) => fail(&format!(
+            "the move failed ({err}), run 'linakctl height' to read where the desk stopped"
+        )),
+    }
+}
+
+fn bad_target() -> ExitCode {
+    eprintln!("error: move needs a target in tenths mm absolute, run 'linakctl height' to read the current one");
+    ExitCode::from(2)
+}
+
+/// Stores the travel limit of the desk. The desk exposes no limit, and a target above its
+/// top makes it run up, reverse and stop, so this writes such a target and stores where
+/// the desk stops. See linak-ble-protocol.md, "Reading height".
+fn calibrate() -> ExitCode {
+    let desk = match desk() {
+        Ok(desk) => desk,
+        Err(code) => return code,
+    };
+
+    println!("the desk will rise to its top, then drive down a little and stop");
+    println!("clear the space above it, then press Enter");
+    let mut line = String::new();
+    if !matches!(std::io::stdin().read_line(&mut line), Ok(n) if n > 0) {
+        eprintln!("error: calibrate moves the desk only after a press of Enter, run 'linakctl calibrate' in a terminal");
+        return ExitCode::from(2);
+    }
+
+    if let Err(err) = register(&desk) {
+        return fail(&format!(
+            "cannot register a client ID with the desk ({err}), run 'linakctl calibrate' again"
+        ));
+    }
+
+    let value = match run_move(&desk, PROBE_TARGET) {
+        Ok(Move::Stopped(value)) => value,
+        Ok(Move::NeverMoved(_)) => return fail(
+            "the desk accepted the writes and did not move, check that nothing blocks it, then run 'linakctl calibrate' again",
+        ),
+        Ok(Move::Timeout) => return fail(&format!(
+            "the desk did not stop in {MOVE_TIMEOUT:?}, run 'linakctl height' to read where it stopped, then run 'linakctl calibrate' again"
+        )),
+        Err(err) => return fail(&format!(
+            "the move failed ({err}), run 'linakctl height' to read where the desk stopped, then run 'linakctl calibrate' again"
+        )),
+    };
+
+    let Some(end) = raw_position(&value) else {
+        return fail("the desk returned a height too short to hold a position, run 'linakctl calibrate' again");
+    };
+    let Some(limit) = probe_limit(end) else {
+        return fail(&format!(
+            "the desk stopped at {end} raw, which is not a top linakctl can use, park the desk lower and run 'linakctl calibrate' again, and open an issue at https://github.com/dnadales/linakctl/issues if it repeats"
+        ));
+    };
+
+    if let Err(err) = write_state(&desk.address, &limit.to_string()) {
+        return fail(&format!(
+            "{err}, make that directory writable, then run 'linakctl calibrate' again"
+        ));
+    }
+    println!("travel limit {}", format_position(limit, desk.offset));
+    ExitCode::SUCCESS
+}
+
 /// The state file that holds the address of the desk linakctl uses. Every other state
 /// file is named after a desk address and holds that desk's travel limit.
 const CURRENT: &str = "current";
@@ -97,6 +211,18 @@ fn write_state(name: &str, value: &str) -> Result<(), String> {
     std::fs::create_dir_all(&dir)
         .and_then(|()| std::fs::write(dir.join(name), format!("{value}\n")))
         .map_err(|err| format!("cannot write {} ({err})", dir.join(name).display()))
+}
+
+/// The travel limit that `calibrate` stored for this desk.
+fn travel_limit(desk: &Desk) -> Result<u16, ExitCode> {
+    read_state(&desk.address)
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| {
+            fail(&format!(
+                "no travel limit is stored for desk {}, run 'linakctl calibrate'",
+                desk.address
+            ))
+        })
 }
 
 /// The D-Bus path this process serves its pairing agent at, and the capability it
@@ -405,12 +531,13 @@ fn desk() -> Result<Desk, ExitCode> {
         }
     };
 
-    let (Some(height), Some(dpg)) = (
+    let (Some(height), Some(dpg), Some(move_to)) = (
         find_char(&objects, &device, HEIGHT_UUID),
         find_char(&objects, &device, DPG_UUID),
+        find_char(&objects, &device, MOVE_UUID),
     ) else {
         return Err(fail(&format!(
-            "desk {address} carries no height or DPG characteristic, rebuild the UUID map in linak-ble-protocol.md"
+            "desk {address} carries no height, DPG or move-to characteristic, rebuild the UUID map in linak-ble-protocol.md"
         )));
     };
 
@@ -435,7 +562,10 @@ fn desk() -> Result<Desk, ExitCode> {
     Ok(Desk {
         conn,
         height,
+        dpg,
+        move_to,
         offset,
+        address,
     })
 }
 
@@ -637,11 +767,174 @@ fn dpg_offset(reply: &[u8]) -> Option<u32> {
     ])))
 }
 
+/// The client ID slot, DPG 0x86. See linak-ble-protocol.md, "The client-ID gate".
+const DPG_USER_ID: u8 = 0x86;
+
+/// Writes a client ID. Any ID works. See linak-ble-protocol.md, "The client-ID gate".
+const REGISTER_FRAME: [u8; 20] = [
+    0x7f, 0x86, 0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+    0x0e, 0x0f, 0x10, 0x11,
+];
+
+/// The registration flag from a DPG 0x86 reply. The frame is `01 11 <flag> <16 bytes>`.
+/// See linak-ble-protocol.md, "The client-ID gate".
+fn dpg_registered(reply: &[u8]) -> Option<bool> {
+    if *reply.first()? != 0x01 || *reply.get(1)? != 0x11 {
+        return None;
+    }
+    Some(*reply.get(2)? == 0x01)
+}
+
+/// Registers a client ID when the desk carries none. The desk returns success on every
+/// movement write and moves nothing until it holds one.
+/// See linak-ble-protocol.md, "The client-ID gate".
+fn register(desk: &Desk) -> zbus::Result<()> {
+    if dpg_registered(&dpg_query(&desk.conn, &desk.dpg, DPG_USER_ID)?) == Some(true) {
+        return Ok(());
+    }
+    write_char(&desk.conn, &desk.dpg, &REGISTER_FRAME)
+}
+
+/// The target `calibrate` writes. It lies above the top of the reference desk, which runs
+/// up, reverses, and stops at a position that repeats. A target far above the travel
+/// sends the desk to the bottom stop instead, so this is not a large number.
+/// See linak-ble-protocol.md, "Frame formats" and "Reading height".
+const PROBE_TARGET: u16 = 6600;
+
+/// The desk stops when the movement writes arrive more than 200ms apart.
+/// See linak-ble-protocol.md, "Frame formats".
+const MOVE_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Caps a move that never reaches its target. A full sweep is well inside it.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How many still readings end a move that has already moved. One stray reading must not
+/// end it, so this is more than one. It does not cover the start, because a desk that has
+/// not started yet reads still too. `START_TIMEOUT` covers that.
+const STILL_READINGS: u8 = 5;
+
+/// How long the desk can stay still at the start before the move counts as dropped.
+/// The reference desk starts moving 1.3s after the first write, so this leaves room for a
+/// slower one. See linak-ble-protocol.md, "Latency".
+const START_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// The desk ignores a target closer than this, in tenths of a millimetre.
+/// See linak-ble-protocol.md, "Frame formats".
+const MIN_MOVE: u16 = 15;
+
+/// How a move ended. `NeverMoved` carries a desk that has arrived and a desk that drops
+/// every write, so the caller must measure the distance left.
+enum Move {
+    Stopped(Vec<u8>),
+    NeverMoved(Vec<u8>),
+    Timeout,
+}
+
+/// The position to write for an absolute target. Returns `None` outside the travel.
+fn raw_target(absolute: u32, offset: u32, limit: u16) -> Option<u16> {
+    let raw = absolute.checked_sub(offset)?;
+    (raw <= u32::from(limit)).then_some(raw as u16)
+}
+
+/// The travel limit from where the calibration move stopped. Returns `None` for a stop
+/// that is not a top: a desk that reached the target has a top above it, and a desk at 0
+/// went to the bottom stop. See linak-ble-protocol.md, "Reading height".
+fn probe_limit(end: u16) -> Option<u16> {
+    (end > 0 && end.abs_diff(PROBE_TARGET) >= MIN_MOVE).then_some(end)
+}
+
+/// What one height reading says about a move in flight.
+#[derive(Debug, PartialEq)]
+enum Step {
+    Arrived,
+    NeverMoved,
+    Stopped,
+    Continue,
+}
+
+/// One move across readings. The decision lives here and not in the loop, so it can be
+/// checked without a desk.
+///
+/// A still reading means two different things, and one counter cannot carry both. Before
+/// the desk moves it means the desk has not started, and the desk takes 1.3s to start. So
+/// only the start window ends a move that never moved. After the desk moves, a run of
+/// still readings means it stopped. See linak-ble-protocol.md, "Latency".
+struct Progress {
+    target: u16,
+    start: Option<u16>,
+    moved: bool,
+    still: u8,
+}
+
+impl Progress {
+    fn new(target: u16) -> Self {
+        Progress {
+            target,
+            start: None,
+            moved: false,
+            still: 0,
+        }
+    }
+
+    /// Takes one reading. `start_window_open` is false once the desk has had long enough
+    /// to start, and it counts only while the desk has not moved.
+    fn step(&mut self, position: Option<u16>, speed: Option<i16>, start_window_open: bool) -> Step {
+        self.start = self.start.or(position);
+        let running = speed != Some(0);
+        self.moved = self.moved || running || position != self.start;
+        self.still = if running { 0 } else { self.still + 1 };
+
+        if position == Some(self.target) {
+            return Step::Arrived;
+        }
+        if !self.moved {
+            return if start_window_open {
+                Step::Continue
+            } else {
+                Step::NeverMoved
+            };
+        }
+        if self.still >= STILL_READINGS {
+            Step::Stopped
+        } else {
+            Step::Continue
+        }
+    }
+}
+
+/// Writes the target every 200ms until the desk arrives or stops.
+fn run_move(desk: &Desk, target: u16) -> zbus::Result<Move> {
+    let deadline = std::time::Instant::now() + MOVE_TIMEOUT;
+    let start_deadline = std::time::Instant::now() + START_TIMEOUT;
+    let mut progress = Progress::new(target);
+    loop {
+        write_char(&desk.conn, &desk.move_to, &target.to_le_bytes())?;
+        std::thread::sleep(MOVE_INTERVAL);
+        let value = read_char(&desk.conn, &desk.height)?;
+        let now = std::time::Instant::now();
+
+        match progress.step(
+            raw_position(&value),
+            raw_speed(&value),
+            now < start_deadline,
+        ) {
+            Step::Arrived | Step::Stopped => return Ok(Move::Stopped(value)),
+            Step::NeverMoved => return Ok(Move::NeverMoved(value)),
+            Step::Continue if now >= deadline => return Ok(Move::Timeout),
+            Step::Continue => {}
+        }
+    }
+}
+
 // 99fa0021 returns position as a little-endian u16, then speed as a little-endian i16.
 // A move down reads a negative speed.
 // See linak-ble-protocol.md, "Reading height".
 fn raw_position(value: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes([*value.first()?, *value.get(1)?]))
+}
+
+fn raw_speed(value: &[u8]) -> Option<i16> {
+    Some(i16::from_le_bytes([*value.get(2)?, *value.get(3)?]))
 }
 
 /// The one form every command prints a position in.
@@ -667,6 +960,13 @@ mod tests {
             format_height(&[0xd2, 0x04, 0x00, 0x00], 5000).unwrap(),
             "1234 raw, 6234 tenths mm absolute"
         );
+    }
+
+    // The desk read 82 f9 as the speed of a move down on 2026-12-01. As a u16 that is
+    // 63874, which looks like a fast move up. See linak-ble-protocol.md, "Reading height".
+    #[test]
+    fn decodes_a_downward_speed_as_negative() {
+        assert_eq!(raw_speed(&[0x0e, 0x18, 0x82, 0xf9]), Some(-1662));
     }
 
     #[test]
@@ -695,6 +995,99 @@ mod tests {
     #[test]
     fn rejects_a_reply_that_is_not_an_offset_frame() {
         assert_eq!(dpg_offset(&[0x01, 0x11, 0x00, 0x34, 0x12]), None);
+    }
+
+    #[test]
+    fn decodes_the_registration_flag() {
+        let mut frame = vec![0x01, 0x11, 0x01];
+        frame.extend_from_slice(&[0u8; 16]);
+        assert_eq!(dpg_registered(&frame), Some(true));
+        frame[2] = 0x00;
+        assert_eq!(dpg_registered(&frame), Some(false));
+    }
+
+    // An offset frame carries 0x01 in the same byte as a set registration flag, so a
+    // parser that skips the length byte reads an unregistered desk as registered.
+    #[test]
+    fn rejects_a_reply_that_is_not_a_user_id_frame() {
+        assert_eq!(dpg_registered(&[0x01, 0x03, 0x01, 0x9c, 0x18]), None);
+        assert_eq!(dpg_registered(&[0x01, 0x11]), None);
+    }
+
+    // The bottom stop is the offset itself, and the top limit is the offset plus the
+    // stored limit. See linak-ble-protocol.md, "Reading height".
+    #[test]
+    fn refuses_a_target_outside_the_travel() {
+        assert_eq!(raw_target(6300, 6300, 6142), Some(0));
+        assert_eq!(raw_target(12442, 6300, 6142), Some(6142));
+        assert_eq!(raw_target(6299, 6300, 6142), None);
+        assert_eq!(raw_target(12443, 6300, 6142), None);
+    }
+
+    // The reference desk stopped at 6142 after the probe. A taller desk reaches the
+    // probe target and stops there, and that is not its top. A desk that went to the
+    // bottom stop reads 0. Storing either as a limit gives a wrong limit.
+    // See linak-ble-protocol.md, "Reading height".
+    #[test]
+    fn stores_only_a_stop_below_the_probe_target() {
+        assert_eq!(probe_limit(6142), Some(6142));
+        assert_eq!(probe_limit(PROBE_TARGET), None);
+        assert_eq!(probe_limit(PROBE_TARGET - 4), None);
+        assert_eq!(probe_limit(0), None);
+    }
+
+    // The desk takes 1.3s to start, which is more readings than STILL_READINGS. So a
+    // still desk inside the start window must not end the move. This is the case that
+    // reported a working move as a dropped one.
+    // See linak-ble-protocol.md, "Latency".
+    #[test]
+    fn waits_out_a_slow_start() {
+        let mut progress = Progress::new(2979);
+        for reading in 0..10 {
+            assert_eq!(
+                progress.step(Some(1145), Some(0), true),
+                Step::Continue,
+                "reading {reading}"
+            );
+        }
+    }
+
+    // A slow start followed by a real move must end as a stop, and never as a desk that
+    // never moved.
+    #[test]
+    fn a_slow_start_then_a_move_ends_as_a_stop() {
+        let mut progress = Progress::new(2979);
+        for _ in 0..10 {
+            progress.step(Some(1145), Some(0), true);
+        }
+        assert_eq!(progress.step(Some(1200), Some(6208), true), Step::Continue);
+        // The desk stops 4 units short, so it never reads the target.
+        for _ in 1..STILL_READINGS {
+            assert_eq!(progress.step(Some(2975), Some(0), false), Step::Continue);
+        }
+        assert_eq!(progress.step(Some(2975), Some(0), false), Step::Stopped);
+    }
+
+    // Once the start window closes, a desk that has not moved has dropped the writes.
+    #[test]
+    fn calls_a_still_desk_never_moved_after_the_start_window() {
+        let mut progress = Progress::new(2979);
+        assert_eq!(progress.step(Some(1145), Some(0), true), Step::Continue);
+        assert_eq!(progress.step(Some(1145), Some(0), false), Step::NeverMoved);
+    }
+
+    #[test]
+    fn reports_a_desk_that_reaches_the_target() {
+        let mut progress = Progress::new(2979);
+        assert_eq!(progress.step(Some(1145), Some(0), true), Step::Continue);
+        assert_eq!(progress.step(Some(2979), Some(0), true), Step::Arrived);
+    }
+
+    // A desk already on the target never moves, and that is not a dropped write.
+    #[test]
+    fn reports_a_desk_already_on_the_target() {
+        let mut progress = Progress::new(2979);
+        assert_eq!(progress.step(Some(2979), Some(0), true), Step::Arrived);
     }
 
     /// A BlueZ object list with one desk per `(address, paired, rssi)`.

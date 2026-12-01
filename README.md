@@ -37,7 +37,11 @@ The executable half lives in `tests/smoke.rs`.
 | Command | Arguments | Output | Exit |
 |---|---|---|---|
 | `height` | | `<raw> raw, <absolute> tenths mm absolute` on stdout | 0 |
+| `move` | `<n>` tenths mm absolute | the height where the desk stopped, on stdout | 0 |
+| `move` | missing or not a number | `error: move needs a target in tenths mm absolute, ...` on stderr | 2 |
 | `pair` | | `paired <address>` on stdout | 0 |
+| `calibrate` | | `travel limit <raw> raw, <absolute> tenths mm absolute` on stdout, after a press of Enter | 0 |
+| `calibrate` | end of input before Enter | `error: calibrate moves the desk only after a press of Enter, ...` on stderr | 2 |
 | `--help` | | usage on stdout | 0 |
 | (none) | | usage on stderr | 2 |
 | anything else | | `error: unknown command '<name>', run 'linakctl --help'` on stderr | 2 |
@@ -66,6 +70,15 @@ handle, and a BlueZ upgrade does not break it. `height` reads
 the desk offset over the DPG channel on every call, so the absolute height is right on
 any desk.
 
+`move` registers a client ID when the desk carries none, because the desk accepts every
+movement write and returns success, then does nothing. It refuses a target above the
+travel limit that `calibrate` stored for the desk. Without a stored limit, it refuses and
+names `linakctl calibrate`. See `linak-ble-protocol.md`, "Reading height".
+
+`move` prints the height where the desk stopped, which is not always the target. The desk
+ignores a target under about 1.5mm away, and it stops a fraction short on a long move.
+See `linak-ble-protocol.md`, "Frame formats".
+
 `pair` covers the first run, so a new desk needs no `bluetoothctl`. It registers a
 pairing agent on the system bus, because BlueZ rejects a pairing confirmation when no
 agent is registered. It then scans for the LINAK service UUID, pairs the desk with the
@@ -76,8 +89,17 @@ user, because that part is physical. The command prints that instruction before 
 A second run against a desk that is already paired exits 0 and only sets `Trusted`.
 See `linak-ble-protocol.md`, "Pairing".
 
-`cargo test` covers the exit codes, the height decode, the offset decode, and the choice
-of desk. It does not talk to a desk.
+`calibrate` stores the travel limit of the desk in `$XDG_STATE_HOME/linakctl/<address>`. A
+new desk needs `linakctl pair`, then `linakctl calibrate`, and a desk you paired before
+keeps its limit. The desk exposes no limit. A target above its top makes it run up, pass
+the handset top stop, reverse, and stop at a position that repeats. So `calibrate` writes
+target 6600 and stores where the desk stops, which is 6141 to 6143 on the reference desk. It
+waits for Enter before the desk moves. A desk that reaches 6600 has its top higher than
+that, so `calibrate` stores nothing and asks for an issue. See `linak-ble-protocol.md`,
+"Reading height".
+
+`cargo test` covers the exit codes, the height decode, the offset decode, the choice of
+desk, the move decisions, and the limit `calibrate` accepts. It does not talk to a desk.
 To check `height` against real hardware, run it in the development shell and compare
 the reading against the handset display.
 `pair` carries no automated test, because it needs an unpaired desk and a button press.
