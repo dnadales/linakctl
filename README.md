@@ -39,9 +39,13 @@ The executable half lives in `tests/smoke.rs`.
 | `height` | | `<raw> raw, <absolute> tenths mm absolute` on stdout | 0 |
 | `move` | `<n>` tenths mm absolute | the height where the desk stopped, on stdout | 0 |
 | `move` | missing or not a number | `error: move needs a target in tenths mm absolute, ...` on stderr | 2 |
+| `move` | `--preset <n>`, 1 to 4 | the height where the desk stopped, on stdout | 0 |
+| `presets` | | one line per slot, `<n> <raw> raw, <absolute> tenths mm absolute` on stdout | 0 |
+| `set-preset` | `<n>`, 1 to 4 | the height it stored, on stdout | 0 |
 | `pair` | | `paired <address>` on stdout | 0 |
 | `calibrate` | | `travel limit <raw> raw, <absolute> tenths mm absolute` on stdout, after a press of Enter | 0 |
 | `calibrate` | end of input before Enter | `error: calibrate moves the desk only after a press of Enter, ...` on stderr | 2 |
+| `move --preset`, `set-preset` | missing or outside 1 to 4 | `error: a preset slot is a number from 1 to 4, ...` on stderr | 2 |
 | `--help` | | usage on stdout | 0 |
 | (none) | | usage on stderr | 2 |
 | anything else | | `error: unknown command '<name>', run 'linakctl --help'` on stderr | 2 |
@@ -72,12 +76,20 @@ any desk.
 
 `move` registers a client ID when the desk carries none, because the desk accepts every
 movement write and returns success, then does nothing. It refuses a target above the
-travel limit that `calibrate` stored for the desk. Without a stored limit, it refuses and
-names `linakctl calibrate`. See `linak-ble-protocol.md`, "Reading height".
+travel limit that `calibrate` stored for the desk, and `move --preset` refuses a slot that
+holds one. The handset can store a slot up to its own top stop, which is higher, and a
+direct write that high makes the desk reverse. Without a stored limit, both refuse and name
+`linakctl calibrate`. See `linak-ble-protocol.md`, "Reading height".
 
 `move` prints the height where the desk stopped, which is not always the target. The desk
 ignores a target under about 1.5mm away, and it stops a fraction short on a long move.
 See `linak-ble-protocol.md`, "Frame formats".
+
+`presets` reads the four handset memory slots over the DPG channel. `move --preset <n>`
+reads one slot and then moves to it, so it needs no command the desk does not already
+answer. `set-preset <n>` stores the current height in a slot, and it reads the slot back
+to check, because the desk answers success on a store it dropped. It refuses a height
+above the travel limit, because `move --preset` refuses that slot.
 
 `pair` covers the first run, so a new desk needs no `bluetoothctl`. It registers a
 pairing agent on the system bus, because BlueZ rejects a pairing confirmation when no
@@ -98,8 +110,12 @@ waits for Enter before the desk moves. A desk that reaches 6600 has its top high
 that, so `calibrate` stores nothing and asks for an issue. See `linak-ble-protocol.md`,
 "Reading height".
 
-`cargo test` covers the exit codes, the height decode, the offset decode, the choice of
-desk, the move decisions, and the limit `calibrate` accepts. It does not talk to a desk.
+`set-preset` overwrites a handset memory button. It takes the current height and not an
+argument, so park the desk where you want the slot to sit, then store it.
+See `linak-ble-protocol.md`, "Presets".
+
+`cargo test` covers the exit codes, the height decode, the offset decode, the preset
+decode, the store frame, the choice of desk, and the limit `calibrate` accepts. It does not talk to a desk.
 To check `height` against real hardware, run it in the development shell and compare
 the reading against the handset display.
 `pair` carries no automated test, because it needs an unpaired desk and a button press.

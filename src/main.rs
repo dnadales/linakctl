@@ -5,7 +5,7 @@ use std::time::Duration;
 use zbus::blocking::Connection;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
-const USAGE: &str = "usage: linakctl <command>\n\ncommands:\n  height             print the desk height\n  pair               pair the desk in front of you and make it the desk linakctl uses\n  move <n>           move the desk to <n> tenths mm absolute\n  calibrate          store the travel limit of the desk, which moves it to its top\n";
+const USAGE: &str = "usage: linakctl <command>\n\ncommands:\n  height             print the desk height\n  pair               pair the desk in front of you and make it the desk linakctl uses\n  move <n>           move the desk to <n> tenths mm absolute\n  move --preset <n>  move the desk to handset memory slot <n>, 1 to 4\n  presets            print the handset memory slots\n  calibrate          store the travel limit of the desk, which moves it to its top\n  set-preset <n>     store the current height in handset memory slot <n>\n";
 
 // The UUIDs the desk advertises. BlueZ re-derives its object paths after an upgrade, so
 // linakctl resolves the paths from these. See linak-ble-protocol.md, "GATT map".
@@ -36,6 +36,8 @@ fn main() -> ExitCode {
         }
         Some("height") => height(),
         Some("move") => move_to(),
+        Some("presets") => presets(),
+        Some("set-preset") => set_preset(),
         Some("pair") => pair(),
         Some("calibrate") => calibrate(),
         Some(other) => {
@@ -77,11 +79,27 @@ fn report(value: &[u8], offset: u32) -> ExitCode {
     }
 }
 
-/// Moves the desk to an absolute height in tenths of a millimetre.
+/// What `move` was asked for. The slot is resolved against the desk, so it cannot
+/// become a position until the link is up.
+enum Target {
+    Absolute(u32),
+    Preset(u8),
+}
+
+/// Moves the desk to an absolute height in tenths of a millimetre, or to a preset.
 /// The argument is parsed before the link comes up, so a wrong one costs no connection.
 fn move_to() -> ExitCode {
-    let Some(Ok(absolute)) = std::env::args().nth(2).map(|arg| arg.parse::<u32>()) else {
-        return bad_target();
+    let mut arguments = std::env::args().skip(2);
+    let target = match arguments.next().as_deref() {
+        Some("--preset") => match arguments.next().as_deref().and_then(preset_cmd) {
+            Some(cmd) => Target::Preset(cmd),
+            None => return bad_slot(),
+        },
+        Some(absolute) => match absolute.parse::<u32>() {
+            Ok(absolute) => Target::Absolute(absolute),
+            Err(_) => return bad_target(),
+        },
+        None => return bad_target(),
     };
 
     let desk = match desk() {
@@ -93,12 +111,28 @@ fn move_to() -> ExitCode {
         Err(code) => return code,
     };
 
-    let Some(target) = raw_target(absolute, desk.offset, limit) else {
-        return fail(&format!(
-            "target {absolute} is outside {} to {}, run 'linakctl height' to read the current height",
-            desk.offset,
-            desk.offset + u32::from(limit)
-        ));
+    let (target, absolute) = match target {
+        Target::Absolute(absolute) => match raw_target(absolute, desk.offset, limit) {
+            Some(target) => (target, absolute),
+            None => {
+                return fail(&format!(
+                    "target {absolute} is outside {} to {}, run 'linakctl height' to read the current height",
+                    desk.offset,
+                    desk.offset + u32::from(limit)
+                ))
+            }
+        },
+        // The handset stores a slot up to its own top stop, which lies above the limit.
+        Target::Preset(cmd) => match read_preset(&desk, cmd) {
+            Ok(raw) if raw <= limit => (raw, u32::from(raw) + desk.offset),
+            Ok(raw) => {
+                let slot = cmd - PRESET_CMDS[0] + 1;
+                return fail(&format!(
+                    "preset {slot} holds {raw} raw, above the top limit {limit} raw, park the desk lower and run 'linakctl set-preset {slot}'"
+                ));
+            }
+            Err(code) => return code,
+        },
     };
 
     if let Err(err) = register(&desk) {
@@ -129,6 +163,88 @@ fn move_to() -> ExitCode {
 fn bad_target() -> ExitCode {
     eprintln!("error: move needs a target in tenths mm absolute, run 'linakctl height' to read the current one");
     ExitCode::from(2)
+}
+
+fn bad_slot() -> ExitCode {
+    eprintln!("error: a preset slot is a number from 1 to 4, run 'linakctl presets' to read them");
+    ExitCode::from(2)
+}
+
+/// Prints one line per handset memory slot.
+fn presets() -> ExitCode {
+    let desk = match desk() {
+        Ok(desk) => desk,
+        Err(code) => return code,
+    };
+
+    for (slot, cmd) in PRESET_CMDS.iter().enumerate() {
+        match read_preset(&desk, *cmd) {
+            Ok(raw) => println!("{} {}", slot + 1, format_position(raw, desk.offset)),
+            Err(code) => return code,
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+/// Stores the current height in one handset memory slot. The desk answers success on a
+/// store it dropped, the same as it does on a movement write, so this reads the slot
+/// back and compares. See linak-ble-protocol.md, "The client-ID gate".
+fn set_preset() -> ExitCode {
+    let Some(cmd) = std::env::args().nth(2).as_deref().and_then(preset_cmd) else {
+        return bad_slot();
+    };
+
+    let desk = match desk() {
+        Ok(desk) => desk,
+        Err(code) => return code,
+    };
+
+    let raw = match read_char(&desk.conn, &desk.height).as_deref().map(raw_position) {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return fail(
+            "the desk returned a height too short to hold a position, run 'linakctl height' to read it again",
+        ),
+        Err(err) => return fail(&format!(
+            "height read failed ({err}), run 'linakctl height' again, which connects the desk when the link is down"
+        )),
+    };
+
+    // A slot above the limit is one that `move --preset` refuses.
+    let limit = match travel_limit(&desk) {
+        Ok(limit) => limit,
+        Err(code) => return code,
+    };
+    if raw > limit {
+        let slot = cmd - PRESET_CMDS[0] + 1;
+        return fail(&format!(
+            "the desk stands at {raw} raw, above the top limit {limit} raw, park the desk lower and run 'linakctl set-preset {slot}' again"
+        ));
+    }
+
+    // Whether a store needs a registered client ID: did not verify. Registering is one
+    // read when the desk already holds an ID, so this pays for the certainty.
+    if let Err(err) = register(&desk) {
+        return fail(&format!(
+            "cannot register a client ID with the desk ({err}), run 'linakctl set-preset' again"
+        ));
+    }
+
+    if let Err(err) = write_char(&desk.conn, &desk.dpg, &store_frame(cmd, raw)) {
+        return fail(&format!(
+            "the store failed ({err}), run 'linakctl presets' to read what the slots hold"
+        ));
+    }
+
+    match read_preset(&desk, cmd) {
+        Ok(stored) if stored == raw => {
+            println!("{}", format_position(stored, desk.offset));
+            ExitCode::SUCCESS
+        }
+        Ok(stored) => fail(&format!(
+            "the desk accepted the store and the slot still holds {stored}, not {raw}, run 'linakctl presets' to read every slot"
+        )),
+        Err(code) => code,
+    }
 }
 
 /// Stores the travel limit of the desk. The desk exposes no limit, and a target above its
@@ -795,6 +911,50 @@ fn register(desk: &Desk) -> zbus::Result<()> {
     write_char(&desk.conn, &desk.dpg, &REGISTER_FRAME)
 }
 
+/// The four handset memory slots, in slot order.
+/// See linak-ble-protocol.md, "Presets".
+const PRESET_CMDS: [u8; 4] = [0x89, 0x8a, 0x8b, 0x8c];
+
+/// The DPG command for a slot number written as text. Returns `None` outside 1 to 4.
+fn preset_cmd(slot: &str) -> Option<u8> {
+    let slot: usize = slot.parse().ok()?;
+    PRESET_CMDS.get(slot.checked_sub(1)?).copied()
+}
+
+/// The stored position from a DPG memory reply. The frame is
+/// `01 07 01 <position little-endian u16> <4 bytes the desk owns>`, so a payload length
+/// other than 7 is some other frame and must not come out as position 0.
+/// See linak-ble-protocol.md, "Presets".
+fn dpg_preset(reply: &[u8]) -> Option<u16> {
+    if *reply.first()? != 0x01 || *reply.get(1)? != 0x07 {
+        return None;
+    }
+    Some(u16::from_le_bytes([*reply.get(3)?, *reply.get(4)?]))
+}
+
+/// The frame that stores a position in one slot. The payload is 3 bytes, and not the 7 a
+/// read returns, because the desk writes the trailing 4 itself.
+/// See linak-ble-protocol.md, "Presets".
+fn store_frame(cmd: u8, raw: u16) -> [u8; 6] {
+    let [low, high] = raw.to_le_bytes();
+    [0x7f, cmd, 0x80, 0x01, low, high]
+}
+
+/// Reads one slot, and turns every failure into the message the user reads.
+fn read_preset(desk: &Desk, cmd: u8) -> Result<u16, ExitCode> {
+    let reply = dpg_query(&desk.conn, &desk.dpg, cmd).map_err(|err| {
+        fail(&format!(
+            "preset read failed ({err}), run 'linakctl presets' again, which connects the desk when the link is down"
+        ))
+    })?;
+
+    dpg_preset(&reply).ok_or_else(|| {
+        fail(&format!(
+            "the desk answered DPG {cmd:#04x} with {reply:02x?}, which carries no preset, run 'linakctl presets' again, and record those bytes in linak-ble-protocol.md if they repeat"
+        ))
+    })
+}
+
 /// The target `calibrate` writes. It lies above the top of the reference desk, which runs
 /// up, reverses, and stops at a position that repeats. A target far above the travel
 /// sends the desk to the bottom stop instead, so this is not a large number.
@@ -1034,6 +1194,53 @@ mod tests {
         assert_eq!(probe_limit(PROBE_TARGET), None);
         assert_eq!(probe_limit(PROBE_TARGET - 4), None);
         assert_eq!(probe_limit(0), None);
+    }
+
+    // A memory frame is 0x01, then payload length 7, then a byte of its own, then the
+    // position as a little-endian u16, then 4 bytes the desk owns. 4660 is 0x1234, so
+    // this pins the byte order. See linak-ble-protocol.md, "Presets".
+    #[test]
+    fn decodes_a_preset_frame() {
+        let frame = [0x01, 0x07, 0x01, 0x34, 0x12, 0x9e, 0xd8, 0x75, 0x01];
+        assert_eq!(dpg_preset(&frame), Some(4660));
+    }
+
+    // An offset frame and a user-ID frame both start with 0x01 and then carry a length
+    // that is not 7. Reading either as a preset gives a plausible wrong position.
+    #[test]
+    fn rejects_a_reply_that_is_not_a_preset_frame() {
+        assert_eq!(dpg_preset(&[0x01, 0x03, 0x01, 0x9c, 0x18]), None);
+        assert_eq!(dpg_preset(&[0x01, 0x11, 0x01, 0x02, 0x03]), None);
+        assert_eq!(dpg_preset(&[0x00, 0x07, 0x01, 0x34, 0x12]), None);
+        assert_eq!(dpg_preset(&[0x01, 0x07, 0x01, 0x34]), None);
+    }
+
+    // Slots are 1 to 4, and the commands run 0x89 to 0x8c in that order.
+    // See linak-ble-protocol.md, "Presets".
+    #[test]
+    fn maps_a_slot_number_to_its_dpg_command() {
+        assert_eq!(preset_cmd("1"), Some(0x89));
+        assert_eq!(preset_cmd("4"), Some(0x8c));
+    }
+
+    #[test]
+    fn refuses_a_slot_outside_one_to_four() {
+        assert_eq!(preset_cmd("0"), None);
+        assert_eq!(preset_cmd("5"), None);
+        assert_eq!(preset_cmd("-1"), None);
+        assert_eq!(preset_cmd(""), None);
+        assert_eq!(preset_cmd("two"), None);
+    }
+
+    // The store payload is 3 bytes. A frame that echoed the 7 bytes of a read would
+    // carry the trailing 4 the desk overwrites anyway.
+    // See linak-ble-protocol.md, "Presets".
+    #[test]
+    fn builds_a_store_frame() {
+        assert_eq!(
+            store_frame(0x8b, 4660),
+            [0x7f, 0x8b, 0x80, 0x01, 0x34, 0x12]
+        );
     }
 
     // The desk takes 1.3s to start, which is more readings than STILL_READINGS. So a

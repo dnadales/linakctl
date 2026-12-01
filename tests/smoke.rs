@@ -60,3 +60,27 @@ fn help_prints_usage_on_stdout() {
         stdout(&out)
     );
 }
+
+// Contract: a preset slot outside 1 to 4 names the next action and exits 2.
+// The slot is parsed before the link comes up, so this needs no desk.
+#[test]
+fn a_bad_preset_slot_names_the_next_action() {
+    for args in [
+        vec!["move", "--preset"],
+        vec!["move", "--preset", "0"],
+        vec!["move", "--preset", "5"],
+        vec!["move", "--preset", "two"],
+        vec!["set-preset"],
+        vec!["set-preset", "9"],
+    ] {
+        let out = run(&args);
+
+        assert_eq!(out.status.code(), Some(2), "exit code for {args:?}");
+        assert!(out.stdout.is_empty(), "stdout must stay empty for {args:?}");
+        assert_eq!(
+            stderr(&out),
+            "error: a preset slot is a number from 1 to 4, run 'linakctl presets' to read them\n",
+            "stderr for {args:?}"
+        );
+    }
+}
