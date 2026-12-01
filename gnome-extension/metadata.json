@@ -1,0 +1,8 @@
+{
+  "uuid": "linakctl@dnadales",
+  "name": "linakctl desk presets",
+  "description": "A desk icon in the top bar. Its menu moves the desk to a handset memory slot.",
+  "shell-version": ["49"],
+  "session-modes": ["user", "unlock-dialog"],
+  "url": "https://github.com/dnadales/linakctl"
+}

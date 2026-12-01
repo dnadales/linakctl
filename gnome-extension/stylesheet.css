@@ -1,0 +1,6 @@
+/* More room between the presets. Two class names beat the theme's single
+ * .popup-menu-item rule. */
+.popup-menu-item.linakctl-preset {
+    padding-top: 12px;
+    padding-bottom: 12px;
+}

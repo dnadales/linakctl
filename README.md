@@ -122,6 +122,83 @@ the reading against the handset display.
 To check it, remove the bond with `bluetoothctl remove <address>`, then run `linakctl
 pair`.
 
+## The panel menu
+
+`gnome-extension/` holds a GNOME Shell extension that puts a desk icon in the top bar. A
+click on the icon opens a menu with the four preset slots. Shell facts live in
+`gnome-shell-panel.md`, which is the specification of record for the extension, the same as
+`linak-ble-protocol.md` is for the desk.
+
+Run it in the development VM, described below. Do not start a GNOME Shell on the host,
+in any form. A headless shell leaks an `ibus-daemon` that grows until a `kill`.
+`gnome-shell-panel.md`, "The development loop", carries the measurement.
+
+A click on `Preset <n>` spawns `linakctl move --preset <n>`, so the shell process needs
+`linakctl` on its PATH. When the move ends, the slot number shows next to the icon, and the
+item carries a check in the menu. Both stay until another move ends. Every failure lands in
+a GNOME notification, which carries the line `linakctl` wrote on stderr. That line already
+names the next action, so the extension writes no message of its own.
+
+One move runs at a time, because two `linakctl` processes would write movement frames to
+the same desk. During a move the menu shows `Stop`, which kills the `linakctl` process.
+The desk stops when the movement writes stop. A click on a preset during a move stops that
+move, then moves to the new preset, so the last click wins. After a stop, no number shows
+next to the icon. When the extension starts, it runs `linakctl presets` and `linakctl
+height`. If the desk stands less than 1.5mm from a slot, that slot number shows. If the
+desk is out of reach, no number shows before the first move, and no notification shows.
+
+The icon and its menu stay in the top bar on the lock screen, because `metadata.json`
+lists the `unlock-dialog` session mode. So anyone at the locked machine can move the desk,
+the same as with the handset.
+
+The icon is `gnome-extension/desk-symbolic.svg`, a 16x16 shape with no colour. The shell
+paints it in the panel text colour, because the file name ends in `-symbolic.svg`.
+`gnome-extension/stylesheet.css` sets the padding of the menu items.
+
+## The development VM
+
+`devvm.nix` holds a GNOME session in a virtual machine, with the extension installed and
+a terminal that tails the click log. Use it to open the menu with a pointer and watch
+what happens.
+
+```bash
+export LINAKCTL_EXTENSION=$PWD/gnome-extension
+nix run .#devvm
+```
+
+The guest mounts `$LINAKCTL_EXTENSION` over 9p, so an edit on the host needs no rebuild
+of the VM. It logs in as `desk`, with the password `desk`, and it forwards `127.0.0.1:2222`
+to its ssh port. The disk image lands in the working directory as `deskvm.qcow2`, so run
+the command somewhere outside the repository, or pass `NIX_DISK_IMAGE`.
+
+After an edit to `extension.js`, reload it with one command on the host, because the shell
+imports the file once per process:
+
+```bash
+ssh -p 2222 desk@127.0.0.1 sudo systemctl restart display-manager
+```
+
+The `ssh` runs on the host and reaches the guest over the forwarded port. The `sudo` runs
+in the guest, where it asks for no password. The login password is `desk`. To answer no
+prompt at all, copy your key to the guest once with
+`ssh-copy-id -p 2222 desk@127.0.0.1`.
+
+The guest pins nixpkgs 25.11, which carries GNOME 49, the version `metadata.json` names. The `nixpkgs` input
+of this flake carries a newer GNOME, and the shell refuses an extension whose
+`shell-version` does not name its own major version.
+
+The guest carries no `linakctl` and no Bluetooth adapter, so a click there shows the
+"Cannot run linakctl" notification. That still covers the notification path, and it covers
+no move.
+
+For the real top bar, the flake carries the extension as a package. `nix build
+.#gnome-extension` gives `share/gnome-shell/extensions/linakctl@dnadales`, which is where
+the shell looks for it in a profile. Put that package and the `default` package in the
+user packages, then the uuid in the `enabled-extensions` dconf key. Wayland has no
+in-session shell reload, and the shell imports `extension.js` once per process, so every
+change to the extension costs a log out and a log in. Read the click lines there with
+`journalctl --user -f`.
+
 ## Checks
 
 ```bash
@@ -129,6 +206,9 @@ nix flake check
 ```
 
 This builds the app, runs the tests, then runs `cargo clippy -- -D warnings` and `cargo fmt --check`.
+It also parses `gnome-extension/extension.js` and checks that the extension metadata
+carries the four keys the shell needs. The shell itself is the only judge of a panel
+button, so no check covers what the icon and the menu look like or do.
 
 ## License
 
