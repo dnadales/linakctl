@@ -5,6 +5,15 @@ Command line control for a Linak standing desk over Bluetooth Low Energy.
 Device behaviour lives in `linak-ble-protocol.md`, which is the specification of record
 for the desk. It defines `DPG` and every frame this tool writes.
 
+## Platform support
+
+`linakctl` runs on Linux with BlueZ. The Nix flake is the only install path this
+repository carries. The panel extension names GNOME Shell 49 in `metadata.json`, and the
+shell refuses an extension on any other version. All tests ran on one `DESK 2055`.
+
+If you need another install path, another GNOME version, or another desk, open an issue
+or a pull request.
+
 ## Development shell
 
 ```bash
