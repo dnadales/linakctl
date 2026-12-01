@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "deny": [
+      "Bash(gnome-shell:*)",
+      "Bash(dbus-run-session:*)",
+      "Bash(mutter:*)"
+    ]
+  }
+}
