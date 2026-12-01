@@ -1,0 +1,10 @@
+[package]
+name = "linakctl"
+version = "0.1.0"
+edition = "2021"
+description = "Command line control for a LINAK DPG standing desk over Bluetooth Low Energy"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/dnadales/linakctl"
+
+[dependencies]
+zbus = "5.19.0"
